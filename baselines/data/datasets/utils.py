@@ -16,7 +16,7 @@ def load_obj_part_sem_seg(gt_root, image_root, gt_ext="png", image_ext="jpg", da
         if data_list is not None:
             if data["file_name"] not in img_list:
                 continue
-        data_dicts[i]["obj_sem_seg_file_name"] = data["sem_seg_file_name"].replace('part','obj')
+        data_dicts[i]["obj_sem_seg_file_name"] = data["sem_seg_file_name"].replace('annotations_detectron2_part', 'annotations_detectron2_obj')  # only the dir: a plain 'part' also hits the data root (part_datasets)
         new_data_dicts.append(data_dicts[i])
     return new_data_dicts
 

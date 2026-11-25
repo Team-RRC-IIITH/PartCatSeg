@@ -8,18 +8,20 @@ import copy
 import itertools
 import logging
 import os
+import random
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from typing import Any, Dict, List, Set
 
 import detectron2.utils.comm as comm
 import torch
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import get_cfg
-from detectron2.data import MetadataCatalog
+from detectron2.data import DatasetCatalog, MetadataCatalog
 from detectron2.data.benchmark import DataLoaderBenchmark
 from detectron2.engine import (
     DefaultTrainer,
+    HookBase,
     SimpleTrainer,
     default_argument_parser,
     default_setup,
@@ -38,6 +40,7 @@ from detectron2.utils.events import CommonMetricPrinter, JSONWriter
 from baselines import add_mask_former_config, SemanticSegmentorWithTTA
 from baselines.data import (
     SemanticObjPartDatasetMapper,
+    SemanticObjPartMaterialDatasetMapper,
     PartImagenetDatasetMapper,
     PartImagenetOODDatasetMapper,
 )
@@ -48,6 +51,8 @@ from baselines.data import (
 from baselines.evaluation import (
     CATSegEvaluator,
     PartCATSegEvaluator,
+    MaterialSemSegEvaluator,
+    HopsEvaluator,
     # ObjCATSegEvaluator
 )
 from baselines.utils.post_process_utils import dense_crf_post_process
@@ -57,6 +62,8 @@ from baselines.utils.misc import random_seed
 evaluator_classes = {
     "CATSeg": CATSegEvaluator,
     "PartCATSeg": PartCATSegEvaluator,
+    "PartMaterialCATSeg": PartCATSegEvaluator,
+    "Hops": HopsEvaluator,  # HOPS's own protocol, see baselines/evaluation/hops_evaluation.py
     # "ObjCATSeg": ObjCATSegEvaluator,
     # "ObjPartCATSeg": ObjCATSegEvaluator,
 }
@@ -87,6 +94,74 @@ class AccumTrainer(SimpleTrainer):
         self.optimizer.step()
 
 
+class ValLossHook(HookBase):
+    """
+    Every `period` iterations (and at the last one), the training losses on a fixed set of held-out
+    images, computed without gradients and logged as val_<loss> next to the training losses in
+    metrics.json; plot both with plot_training.py to see over-fitting.
+    The images go through the training mapper once, at start-up, so their random crop / flip /
+    colour jitter is frozen and every evaluation sees exactly the same inputs.
+    A loss only averages over its own task's images: loss_material over "material" records, the
+    other losses over the rest (PartMaterialCATSeg reports 0 for the task a record lacks).
+    """
+
+    def __init__(self, cfg, period, dataset_names, images_per_dataset, mapper):
+        self._period = period
+        rng = random.Random(0)
+        self._samples = []
+        for name in dataset_names:
+            records = DatasetCatalog.get(name)
+            for record in rng.sample(records, min(images_per_dataset, len(records))):
+                mapped = mapper(record)
+                if mapped is not None:
+                    self._samples.append(mapped)
+        logging.getLogger("detectron2.trainer").info(
+            f"[ValLossHook] {len(self._samples)} images from {list(dataset_names)}, every {period} iterations")
+
+    def after_step(self):
+        it = self.trainer.iter + 1
+        if it % self._period and it != self.trainer.max_iter:
+            return
+        model = self.trainer.model
+        sums, counts = defaultdict(float), defaultdict(int)
+        with torch.no_grad():
+            for sample in self._samples:
+                material = sample.get("task") == "material"
+                for k, v in model([sample]).items():
+                    if (k == "loss_material") == material:
+                        sums[k] += float(v)
+                        counts[k] += 1
+        self.trainer.storage.put_scalars(**{f"val_{k}": sums[k] / counts[k] for k in sums},
+                                         smoothing_hint=False)
+
+
+class ProgressBarHook(HookBase):
+    """
+    A tqdm bar over the optimizer steps (iteration / MAX_ITER, rate, ETA), starting at the resumed
+    iteration, with the losses (median of the last 20 logged values) as its postfix.
+    Detectron2's own 20-iteration log lines keep printing; the bar is redrawn below them.
+    Off with PROGRESS_BAR False in the config.
+    """
+
+    def before_train(self):
+        from tqdm import tqdm
+
+        self._bar = tqdm(total=self.trainer.max_iter, initial=self.trainer.start_iter, desc="train",
+                         unit="step", dynamic_ncols=True, mininterval=2.0, smoothing=0.05)
+
+    def after_step(self):
+        self._bar.update(1)
+        if (self.trainer.iter + 1) % 20 == 0:
+            storage = self.trainer.storage
+            losses = {k: storage.history(k).median(20) for k in storage.histories()
+                      if k.startswith("loss_") and not k.startswith("val_")}
+            self._bar.set_postfix({k[len("loss_"):]: f"{v:.4f}" for k, v in sorted(losses.items())},
+                                  refresh=False)
+
+    def after_train(self):
+        self._bar.close()
+
+
 class Trainer(DefaultTrainer):
     """
     Extension of the Trainer class adapted to DETR.
@@ -99,6 +174,17 @@ class Trainer(DefaultTrainer):
             assert type(self._trainer) is SimpleTrainer, "SOLVER.ACCUM_STEPS is not supported with AMP"
             self._trainer.__class__ = AccumTrainer
             self._trainer.accum_steps = accum_steps
+
+    def build_hooks(self):
+        hooks = super().build_hooks()
+        period = self.cfg.TEST.get("VAL_LOSS_PERIOD", 0)
+        if period > 0 and comm.is_main_process():
+            hook = ValLossHook(self.cfg, period, self.cfg.TEST.VAL_LOSS_DATASETS,
+                               self.cfg.TEST.get("VAL_LOSS_IMAGES", 200), self.build_mapper(self.cfg, True))
+            hooks.insert(len(hooks) - 1, hook)  # before the PeriodicWriter, so the values get written
+        if self.cfg.get("PROGRESS_BAR", True) and comm.is_main_process():
+            hooks.append(ProgressBarHook())
+        return hooks
 
     @classmethod
     def build_evaluator(cls, cfg, dataset_name, output_folder=None):
@@ -113,7 +199,9 @@ class Trainer(DefaultTrainer):
             output_folder = os.path.join(cfg.OUTPUT_DIR, "inference")
         evaluator_list = []
         evaluator_type = MetadataCatalog.get(dataset_name).evaluator_type
-        if evaluator_type in ["sem_seg", "ade20k_panoptic_seg"]:
+        if evaluator_type == "material_sem_seg":
+            evaluator_list.append(MaterialSemSegEvaluator(dataset_name, distributed=True, output_dir=output_folder))
+        elif evaluator_type in ["sem_seg", "ade20k_panoptic_seg"]:
             evaluator = evaluator_classes[cfg.MODEL.META_ARCHITECTURE]
             evaluator_list.append(
                 evaluator(
@@ -136,19 +224,20 @@ class Trainer(DefaultTrainer):
         return DatasetEvaluators(evaluator_list)
 
     @classmethod
-    def build_train_loader(cls, cfg):
-        dataset = None
-        mapper = None
-        # Semantic segmentation dataset mapper
+    def build_mapper(cls, cfg, is_train):
         if cfg.INPUT.DATASET_MAPPER_NAME == "obj_part_semantic":
-            mapper = SemanticObjPartDatasetMapper(cfg, True)
-        elif cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet":
-            mapper = PartImagenetDatasetMapper(cfg, True)
-        elif cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet_ood":
-            mapper = PartImagenetOODDatasetMapper(cfg, True)
-        else:
-            raise NotImplementedError
-        return build_detection_train_loader(cfg, mapper=mapper, dataset=dataset)
+            return SemanticObjPartDatasetMapper(cfg, is_train)
+        if cfg.INPUT.DATASET_MAPPER_NAME == "obj_part_material_semantic":
+            return SemanticObjPartMaterialDatasetMapper(cfg, is_train)
+        if cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet":
+            return PartImagenetDatasetMapper(cfg, is_train)
+        if cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet_ood":
+            return PartImagenetOODDatasetMapper(cfg, is_train)
+        raise NotImplementedError
+
+    @classmethod
+    def build_train_loader(cls, cfg):
+        return build_detection_train_loader(cfg, mapper=cls.build_mapper(cfg, True), dataset=None)
 
     @classmethod
     def build_test_loader(cls, cfg, dataset_name):
@@ -159,16 +248,7 @@ class Trainer(DefaultTrainer):
         Overwrite it if you'd like a different data loader.
         """
 
-        if cfg.INPUT.DATASET_MAPPER_NAME == "obj_part_semantic":
-            mapper = SemanticObjPartDatasetMapper(cfg, False)
-        elif cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet":
-            mapper = PartImagenetDatasetMapper(cfg, False)
-        elif cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet_ood":
-            mapper = PartImagenetOODDatasetMapper(cfg, False)
-        else:
-            raise NotImplementedError
-
-        return build_detection_test_loader(cfg, dataset_name, mapper=mapper)
+        return build_detection_test_loader(cfg, dataset_name, mapper=cls.build_mapper(cfg, False))
 
     def build_writers(self):
         """

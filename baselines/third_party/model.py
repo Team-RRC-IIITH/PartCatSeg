@@ -185,7 +185,15 @@ class ResidualAttentionBlock(nn.Module):
         self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
         return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, need_weights=False):
+        # need_weights=True (added for HOPS) also returns the attention map [B, L, L]
+        if need_weights:
+            self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
+            y = self.ln_1(x)
+            attn_output, attn_weights = self.attn(y, y, y, need_weights=True, attn_mask=self.attn_mask)
+            x = x + attn_output
+            x = x + self.mlp(self.ln_2(x))
+            return x, attn_weights
         x = x + self.attention(self.ln_1(x))
         x = x + self.mlp(self.ln_2(x))
         return x
@@ -194,10 +202,10 @@ class ResidualAttentionBlock(nn.Module):
         y = self.ln_1(x)
         y = F.linear(y, self.attn.in_proj_weight, self.attn.in_proj_bias)
         L, N, D = y.shape # L N 3D
-        
+
         y = y.reshape(L, N, 3, D // 3).permute(2, 1, 0, 3).reshape(3 * N, L, D // 3)
         y = F.linear(y, self.attn.out_proj.weight, self.attn.out_proj.bias)
-        
+
         q, k, v = y.tensor_split(3, dim=0)
         v = v.transpose(1, 0) + x # L N D
 
@@ -211,12 +219,23 @@ class Transformer(nn.Module):
         self.layers = layers
         self.resblocks = nn.Sequential(*[ResidualAttentionBlock(width, heads, attn_mask) for _ in range(layers)])
 
-    def forward(self, x: torch.Tensor, dense=False):
+    def forward(self, x: torch.Tensor, dense=False, need_weights=False):
+        # need_weights=True (added for HOPS, as in their model.py) also returns one attention map per
+        # block; the dense last block (forward_dense) has none, so its entry is None.
+        # NOTE: clip.load builds model_vpt.py, not this file; HOPS's double-last-block quirk lives there.
+        attention_weights = [] if need_weights else None
         for i, resblock in enumerate(self.resblocks):
             if i == self.layers - 1 and dense:
                     x = resblock.forward_dense(x)
+                    if need_weights:
+                        attention_weights.append(None)
+            elif need_weights:
+                x, attn_weights = resblock(x, need_weights=True)
+                attention_weights.append(attn_weights)
             else:
                 x = resblock(x)
+        if need_weights:
+            return x, attention_weights
         return x
 
 
@@ -239,12 +258,12 @@ class VisualTransformer(nn.Module):
         self.patch_size = patch_size
         self.input_resolution = input_resolution
 
-    def forward(self, x: torch.Tensor, dense=False):
+    def forward(self, x: torch.Tensor, dense=False, need_weights=False):
         x = self.conv1(x)  # shape = [*, width, grid, grid]
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
         x = x.permute(0, 2, 1)  # shape = [*, grid ** 2, width]
         x = torch.cat([self.class_embedding.to(x.dtype) + torch.zeros(x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device), x], dim=1)  # shape = [*, grid ** 2 + 1, width]
-        
+
         if dense and (x.shape[1] != self.positional_embedding.shape[0]):
             x = x + self.resized_pos_embed(self.input_resolution, x.shape[1]).to(x.dtype)
         else:
@@ -252,7 +271,10 @@ class VisualTransformer(nn.Module):
         x = self.ln_pre(x)
 
         x = x.permute(1, 0, 2)  # NLD -> LND
-        x = self.transformer(x, dense)
+        if need_weights:
+            x, attention_weights = self.transformer(x, dense, need_weights=True)
+        else:
+            x = self.transformer(x, dense)
         x = x.permute(1, 0, 2)  # LND -> NLD
 
         if dense:
@@ -262,7 +284,9 @@ class VisualTransformer(nn.Module):
 
         if self.proj is not None:
             x = x @ self.proj
-        
+
+        if need_weights:
+            return x, attention_weights
         return x
 
     def resized_pos_embed(self, in_res, tgt_res, mode="bicubic"):
@@ -352,10 +376,12 @@ class CLIP(nn.Module):
         return self.visual.conv1.weight.dtype
 
 
-    def encode_image(self, image, masks=None, pool_mask=None, dense=False):
+    def encode_image(self, image, masks=None, pool_mask=None, dense=False, need_weights=False):
         if pool_mask is not None:
             return self.visual(image.type(self.dtype), mask=pool_mask, dense=dense)
         if masks == None:
+            if need_weights:  # added for HOPS: returns (features, [attention per block])
+                return self.visual(image.type(self.dtype), dense=dense, need_weights=True)
             return self.visual(image.type(self.dtype), dense=dense)
         else:
             return self.visual(image.type(self.dtype), masks.type(self.dtype))

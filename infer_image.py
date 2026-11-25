@@ -56,6 +56,9 @@ MODELS = {
     "ade": ("configs/zero_shot/partcatseg_ade.yaml", "weights/partcatseg_ade.pth"),
     "paco": ("configs/zero_shot/partcatseg_paco_tabletop.yaml",
              "output/partcatseg_paco_tabletop/model_final.pth"),
+    # parts + materials (PartMaterialCATSeg); this script uses its parts, infer_part_material.py both
+    "paco_material": ("configs/zero_shot/partmaterialcatseg_paco_dms.yaml",
+                      "output/partmaterialcatseg_paco_dms/model_final.pth"),
 }
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp"}
 BACKGROUND = np.iinfo(np.uint16).max  # label value for "no part"
@@ -110,8 +113,9 @@ def register_vocab(vocab):
     return name
 
 
-def load_model(name, ckpt=None, test_dataset=None):
-    config, default_ckpt = MODELS[name]
+def load_model(name, ckpt=None, test_dataset=None, config=None):
+    default_config, default_ckpt = MODELS[name]
+    config = config or default_config
     ckpt = Path(ckpt or REPO / default_ckpt)
     if not ckpt.is_file():
         sys.exit(f"checkpoint not found: {ckpt}")
@@ -208,18 +212,37 @@ def crop_box(mask, margin):
     return top, top + sy, left, left + sx
 
 
+def load_obj_classes(path):
+    """--obj-classes JSON: {key: object name}. A key is a mask file name, its stem, or a
+    GraspClutter6D obj_id; keys starting with '_' are comments. null = let the model predict."""
+    return {k: v for k, v in json.loads(Path(path).read_text()).items() if not k.startswith("_")}
+
+
+def given_obj_class(obj_classes, path, obj_id):
+    for key in (path.name, path.stem, str(obj_id)):
+        if key in obj_classes:
+            return obj_classes[key]
+    return None
+
+
 def label_map_per_object(cfg, model, image, masks, class_names, objects, min_score, crop_size, margin,
-                         min_mask_area):
+                         min_mask_area, obj_classes=None):
     """Object-conditioned inference, as in the benchmark but with the object class predicted.
     For each mask: crop around it, resize the crop to crop_size^2, take the object class with the
     highest mean object score inside the mask, then label the mask's pixels with that object's
-    parts only. Pixels outside every mask stay BACKGROUND. Larger masks are painted first."""
+    parts only. Pixels outside every mask stay BACKGROUND. Larger masks are painted first.
+    obj_classes (see load_obj_classes) gives the class for some masks instead of predicting it,
+    the way the benchmark is given the ground-truth class."""
     predictor = model.sem_seg_head.predictor
     n = len(class_names)
     n_part = len(predictor.test_part_classes)
     obj_names = list(predictor.test_obj_in_part_classes)
     owner = np.array([c.split("'s")[0].strip() for c in class_names])
     candidates = [i for i, o in enumerate(obj_names) if not objects or o in objects]
+    unknown = sorted({v for v in (obj_classes or {}).values() if v is not None and v not in obj_names})
+    if unknown:
+        print(f"WARNING: --obj-classes names not in this model's objects, predicted instead: {unknown}\n"
+              f"         known objects: {obj_names}")
 
     labels = np.full(image.shape[:2], BACKGROUND, dtype=np.uint16)
     best = np.zeros(image.shape[:2], dtype=np.float32)
@@ -236,7 +259,8 @@ def label_map_per_object(cfg, model, image, masks, class_names, objects, min_sco
 
         obj_scores = part_obj[n_part:n_part + len(obj_names)][:, m].mean(1).cpu().numpy()
         ranked = sorted(candidates, key=lambda i: -obj_scores[i])
-        obj = obj_names[ranked[0]]
+        given = given_obj_class(obj_classes or {}, path, record["gc6d_obj_id"])
+        obj = given if given in obj_names else obj_names[ranked[0]]
 
         part_scores = specific[:n][:, m]                       # (n, mask pixels)
         part_scores[torch.as_tensor(owner != obj, device=m.device)] = -1.0
@@ -249,6 +273,7 @@ def label_map_per_object(cfg, model, image, masks, class_names, objects, min_sco
         record.update({
             "crop_tlbr": [t, l, b, r],
             "object": obj,
+            "object_source": "given" if given in obj_names else "predicted",
             "object_top3": [[obj_names[i], round(float(obj_scores[i]), 4)] for i in ranked[:3]],
             "parts": {class_names[k]: round(c / label.size, 4)
                       for k, c in zip(*np.unique(label, return_counts=True)) if k != BACKGROUND},
@@ -310,6 +335,10 @@ def main():
     ap.add_argument("--crop-margin", type=float, default=0.15,
                     help="--obj-masks: context around the object, as a fraction of its size per side")
     ap.add_argument("--min-mask-area", type=int, default=100, help="--obj-masks: skip smaller masks (px)")
+    ap.add_argument("--obj-classes", metavar="JSON",
+                    help="--obj-masks: object class per mask instead of predicting it; JSON keyed by mask "
+                         "file name or GraspClutter6D obj_id (e.g. datasets/gc6d_obj_classes.json, or the "
+                         "<stem>_sam3_classes.json written by export_sam3_masks.py)")
     ap.add_argument("--alpha", type=float, default=0.55, help="overlay opacity")
     ap.add_argument("--min-area", type=int, default=None,
                     help="skip drawing parts smaller than this many pixels (default: 0.05%% of image)")
@@ -334,7 +363,9 @@ def main():
     masks = load_masks(args.obj_masks, image.shape[:2]) if args.obj_masks else None
     # distinct output names per mode, so runs with different options don't overwrite each other
     # (mask runs are tagged with the masks' directory, e.g. _mask_visib for GT vs _sam3_masks)
+    obj_classes = load_obj_classes(args.obj_classes) if args.obj_classes and masks else None
     tag = "".join([f"_{Path(args.obj_masks[0]).resolve().parent.name}" if masks else "",
+                   "_given" if obj_classes else "",
                    f"_ms{args.min_score:g}" if args.min_score else ""])
     print(f"image : {image_path}  ({image.shape[1]}x{image.shape[0]})\noutput: {out_dir}")
     if masks:
@@ -363,7 +394,7 @@ def main():
         if masks:
             labels, best, object_records = label_map_per_object(
                 cfg, model, image, masks, class_names, objects, args.min_score,
-                args.crop_size, args.crop_margin, args.min_mask_area)
+                args.crop_size, args.crop_margin, args.min_mask_area, obj_classes)
             vis = Visualizer(image, metadata=meta, instance_mode=ColorMode.IMAGE)
             for (_, mask), rec in zip(sorted(masks, key=lambda pm: -pm[1].sum()), object_records):
                 if "object" in rec:
@@ -372,6 +403,7 @@ def main():
             for rec in object_records:
                 if "object" in rec:
                     print(f"[{name}]   {Path(rec['mask']).name:<20} obj_id {rec['gc6d_obj_id']}  -> "
+                          f"{rec['object']} ({rec['object_source']}); model: "
                           + ", ".join(f"{o} {s:.2f}" for o, s in rec["object_top3"]))
         else:
             scores = predict(cfg, model, image)
@@ -390,7 +422,8 @@ def main():
                        "custom_vocab": bool(vocab), "objects_filter": sorted(objects or []),
                        "min_score": args.min_score, "label_png_background_value": int(BACKGROUND),
                        "obj_masks": object_records is not None, "crop_size": args.crop_size,
-                       "crop_margin": args.crop_margin, "objects": object_records,
+                       "crop_margin": args.crop_margin, "obj_classes": args.obj_classes if obj_classes else None,
+                       "objects": object_records,
                        "class_names": class_names, "parts": parts}, f, indent=2)
         print(f"[{name}] top parts: " + ", ".join(f"{p['part']} {100 * p['pixel_fraction']:.1f}%" for p in parts[:8]))
         panels.append(overlay)

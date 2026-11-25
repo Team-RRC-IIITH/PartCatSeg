@@ -1,0 +1,17 @@
+{
+  "_note": "GraspClutter6D obj_id -> PACO tabletop object name, for infer_image.py --obj-classes. GC6D ships no object names, so these were named by eye from the RGB. Unlisted obj_ids (and out-of-vocabulary ones such as 4 strawberry, 35 spring clamp, 37 wooden block) fall back to the model's own object prediction. 28 is a plastic pitcher, mapped to the nearest PACO class (mug: handle + body).",
+  "9": "can",
+  "11": "box",
+  "16": "box",
+  "22": "spoon",
+  "26": "plate",
+  "27": "bowl",
+  "28": "mug",
+  "31": "ink pen",
+  "39": "drill",
+  "50": "can",
+  "52": "can",
+  "60": "box",
+  "66": "bottle",
+  "72": "box"
+}

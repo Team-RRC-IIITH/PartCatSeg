@@ -20,6 +20,8 @@ datasets/*
 !datasets/partimagenet_preprocess.py
 !datasets/paco_tabletop_preprocess.py
 !datasets/paco_download.sh
+!datasets/gc6d_obj_classes.json
+!datasets/dms_material_preprocess.py
 
 # output
 output/*
@@ -51,6 +53,8 @@ configs/zero_shot/*
 !configs/zero_shot/partcatseg_partimagenet.yaml
 !configs/zero_shot/partcatseg_partimagenet_ood.yaml
 !configs/zero_shot/partcatseg_paco_tabletop.yaml
+!configs/zero_shot/partmaterialcatseg_paco_dms.yaml
+!configs/zero_shot/partmaterialcatseg_paco_dms_mattmpl.yaml
 
 # debug
 debug/
@@ -78,6 +82,7 @@ baselines/*
 !baselines/catseg.py
 !baselines/config.py
 !baselines/partcatseg.py
+!baselines/partmaterialcatseg.py
 !baselines/test_time_augmentation.py
 # !baselines/objcatseg.py
 # !baselines/objpartcatseg.py
@@ -158,7 +163,7 @@ instance/
 .scrapy
 
 # Sphinx documentation
-docs/_build/
+docs/
 
 # PyBuilder
 .pybuilder/

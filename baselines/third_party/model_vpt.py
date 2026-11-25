@@ -217,18 +217,44 @@ class Transformer(nn.Module):
         if self.prompt_tokens is not None:
             nn.init.xavier_uniform_(self.prompt_tokens)
 
-    def forward(self, x: torch.Tensor, dense=False):
+    def forward(self, x: torch.Tensor, dense=False, need_weights=False, hops_compat=False):
+        # need_weights / hops_compat were added for HOPS (baselines/hops.py). With both False (the
+        # default) this is exactly the original loop: the dense last layer runs forward_dense only.
+        #
+        # need_weights=True additionally returns one attention map per block, [B, L, L] (averaged over
+        # heads, nn.MultiheadAttention's default), computed as in HOPS's model_vpt.py.
+        #
+        # hops_compat=True reproduces HOPS's model_vpt.py exactly. Their version replaced the `else:`
+        # below with `if need_weights: ... else: ...`, so with dense=True the last block runs
+        # forward_dense AND THEN the full block again (13 block applications). That happens in HOPS
+        # for every dense encode_image call, with or without need_weights, so HOPS's CLIP dense
+        # features differ from CAT-Seg / PartCATSeg's. Kept, not fixed: HOPS was trained this way.
+        attentions = [] if need_weights else None
         for i, resblock in enumerate(self.resblocks):
             if self.prompt_length > 0 and i < self.prompt_depth:
-                l = self.prompt_length + 1 if i > 0 else 1    
+                l = self.prompt_length + 1 if i > 0 else 1
                 x = torch.cat((x[0:1, :, :], self.prompt_tokens[i].repeat(x.shape[1], 1, 1).permute(1, 0, 2) ,x[l:, :, :]))
-            
+
             if i == self.layers - 1 and dense:
                 x = resblock.forward_dense(x)
                 x = torch.cat((x[0:1, :, :], x[self.prompt_length + 1: :, :]), dim=0)
+                if not hops_compat:
+                    if need_weights:
+                        attentions.append(None)  # forward_dense has no attention map
+                    continue
+                # hops_compat: fall through and apply the full block once more (see above)
+
+            if need_weights:
+                x_attn = resblock.ln_1(x)
+                attn_out, attn_weights = resblock.attn(x_attn, x_attn, x_attn, need_weights=True, attn_mask=resblock.attn_mask)
+                x = x + attn_out
+                attentions.append(attn_weights.clone().detach())  # [B, L, L]
+                x = x + resblock.mlp(resblock.ln_2(x))
             else:
                 x = resblock(x)
-            
+
+        if need_weights:
+            return x, attentions
         return x
 
 
@@ -251,12 +277,13 @@ class VisualTransformer(nn.Module):
         self.patch_size = patch_size
         self.input_resolution = input_resolution
 
-    def forward(self, x: torch.Tensor, dense=False):
+    def forward(self, x: torch.Tensor, dense=False, need_weights=False, hops_compat=False):
+        # need_weights / hops_compat: see Transformer.forward. Defaults = original behaviour.
         x = self.conv1(x)  # shape = [*, width, grid, grid]
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
         x = x.permute(0, 2, 1)  # shape = [*, grid ** 2, width]
         x = torch.cat([self.class_embedding.to(x.dtype) + torch.zeros(x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device), x], dim=1)  # shape = [*, grid ** 2 + 1, width]
-        
+
         if dense and (x.shape[1] != self.positional_embedding.shape[0]):
             x = x + self.resized_pos_embed(self.input_resolution, x.shape[1]).to(x.dtype)
         else:
@@ -265,7 +292,12 @@ class VisualTransformer(nn.Module):
         x = self.ln_pre(x)
 
         x = x.permute(1, 0, 2)  # NLD -> LND
-        x = self.transformer(x, dense)
+        if need_weights:
+            x, attns = self.transformer(x, dense, need_weights=True, hops_compat=hops_compat)
+        elif hops_compat:
+            x = self.transformer(x, dense, hops_compat=True)
+        else:
+            x = self.transformer(x, dense)
         x = x.permute(1, 0, 2)  # LND -> NLD
 
         if dense:
@@ -275,7 +307,9 @@ class VisualTransformer(nn.Module):
 
         if self.proj is not None:
             x = x @ self.proj
-        
+
+        if need_weights:
+            return x, attns
         return x
 
     def resized_pos_embed(self, in_res, tgt_res, mode="bicubic"):
@@ -371,11 +405,23 @@ class CLIP(nn.Module):
         return self.visual.conv1.weight.dtype
 
 
-    def encode_image(self, image, masks=None, pool_mask=None, dense=False):
+    def encode_image(self, image, masks=None, pool_mask=None, dense=False, hops_compat=False):
         if pool_mask is not None:
             return self.visual(image.type(self.dtype), mask=pool_mask, dense=dense)
         if masks == None:
+            if hops_compat:  # HOPS only, see Transformer.forward
+                return self.visual(image.type(self.dtype), dense=dense, hops_compat=True)
             return self.visual(image.type(self.dtype), dense=dense)
+        else:
+            return self.visual(image.type(self.dtype), masks.type(self.dtype))
+
+    def encode_image_with_attn(self, image, masks=None, pool_mask=None, dense=False, need_weights=False, hops_compat=False):
+        # Added for HOPS (same as their model_vpt.py, plus hops_compat). With need_weights=True it
+        # returns (features, [attention per block]); the masks / pool_mask branches are unchanged.
+        if pool_mask is not None:
+            return self.visual(image.type(self.dtype), mask=pool_mask, dense=dense)
+        if masks == None:
+            return self.visual(image.type(self.dtype), dense=dense, need_weights=need_weights, hops_compat=hops_compat)
         else:
             return self.visual(image.type(self.dtype), masks.type(self.dtype))
 

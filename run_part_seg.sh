@@ -4,7 +4,8 @@
 #   sam3 : SAM 3 masks, detected first with export_sam3_masks.py
 #   both : gt, then sam3
 # Edit the paths below, then:  bash run_part_seg.sh
-# Results: results/<scene>/<frame>_paco_{mask_visib,sam3_masks}_{parts,objects,labels}.png + _parts.json
+# Results: results/<scene>/<frame>_paco_{mask_visib,sam3_masks}[_given]_{parts,objects,labels}.png + _parts.json
+# ("_given" = object classes came from OBJ_CLASSES / the SAM 3 prompts instead of the model)
 set -euo pipefail
 
 # ------------------------------------------------------------------ edit here
@@ -15,7 +16,9 @@ IMAGE=$SCENE_DIR/rgb/$FRAME.png                                  # any image wor
 GT_MASKS="$SCENE_DIR/mask_visib/${FRAME}_*.png"                  # gt only
 
 WEIGHTS=output/partcatseg_paco_tabletop/model_final.pth          # PartCATSeg checkpoint
-SAM3_PROMPT=item                                                 # concrete singular noun ("objects" finds nothing)
+OBJ_CLASSES=datasets/gc6d_obj_classes.json                       # gt: obj_id -> object class; empty = model predicts
+SAM3_PROMPTS=(item)                                              # concrete singular nouns ("objects" finds nothing)
+# SAM3_PROMPTS=(pitcher=mug box can bottle)                      # 'prompt=class': each mask gets its prompt's class
 EXTRA_ARGS=()                                                    # e.g. (--min-score 0.1 --crop-margin 0.25)
 
 SOM_PYTHON=/scratch2/ennovatex.Soumo/SegObjectMaterial/.pixi/envs/default/bin/python   # has SAM 3
@@ -42,18 +45,20 @@ if [ "$MODE" = gt ] || [ "$MODE" = both ]; then
     masks=($GT_MASKS)
     [ -e "${masks[0]}" ] || { echo "no GT masks match: $GT_MASKS"; exit 1; }
     echo "=== GT masks: ${#masks[@]}"
-    partseg "${masks[@]}"
+    partseg "${masks[@]}" ${OBJ_CLASSES:+--obj-classes "$OBJ_CLASSES"}
 fi
 
 if [ "$MODE" = sam3 ] || [ "$MODE" = both ]; then
     out=results/$scene/sam3_masks
-    echo "=== SAM 3 masks ('$SAM3_PROMPT') -> $out"
+    echo "=== SAM 3 masks (${SAM3_PROMPTS[*]}) -> $out"
     # SegObjectMaterial's env, called directly: its pixi.toml points HF_HOME at a stale path
     HF_HOME=$HF_CACHE HF_HUB_OFFLINE=1 "$SOM_PYTHON" export_sam3_masks.py "$IMAGE" \
-        --prompt "$SAM3_PROMPT" --out "$out"
+        --prompt "${SAM3_PROMPTS[@]}" --out "$out"
     masks=("$out/${stem}"_sam3_*.png)
-    [ -e "${masks[0]}" ] || { echo "SAM 3 found no objects; try another SAM3_PROMPT"; exit 1; }
-    partseg "${masks[@]}"
+    [ -e "${masks[0]}" ] || { echo "SAM 3 found no objects; try other SAM3_PROMPTS"; exit 1; }
+    classes=()   # the generic "item" prompt carries no class: let the model predict it
+    [ "${SAM3_PROMPTS[*]}" = item ] || classes=(--obj-classes "$out/${stem}_sam3_classes.json")
+    partseg "${masks[@]}" "${classes[@]}"
 fi
 
 echo "=== done: results/$scene/"

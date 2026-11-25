@@ -45,18 +45,50 @@ class DINOv2Backbone(Backbone):
         self._out_feature_channels = {"res2": 256, "res3": 512, "res4": 1024}
         self._out_feature_strides = {"res2": 4, "res3": 8, "res4": 16}
 
-    def forward(self, images):
+    @staticmethod
+    def _attn_map_hook(store):
+        """Forward hook on a DINOv2 Attention module: recomputes its softmax(q k^T * scale) map.
+
+        Added for HOPS, whose own DINOv2 is a modified local copy whose forward_features takes
+        need_weights and returns "attns". Ours comes from the torch.hub cache (commit 85a2460, see
+        fetch_dinov2.py), which must not be edited, so the maps are recomputed from the block's input
+        with the same ops as Attention.forward. The hook returns None, so the block output (and hence
+        the features) is untouched. Maps are computed without gradients.
+        """
+        def hook(module, inputs, output):
+            x = inputs[0]
+            B, N, C = x.shape
+            with torch.no_grad():
+                qkv = module.qkv(x).reshape(B, N, 3, module.num_heads, C // module.num_heads).permute(2, 0, 3, 1, 4)
+                q, k = qkv[0] * module.scale, qkv[1]
+                store.append((q @ k.transpose(-2, -1)).softmax(dim=-1))  # [B, heads, N, N]
+        return hook
+
+    def forward(self, images, need_weights=False):
         """
         Forward pass of the backbone.
 
         Args:
             images (Tensor): Input images tensor of shape (B, C, H, W).
+            need_weights (bool): added for HOPS. If True, also return the per-block self-attention
+                maps (list of [B, heads, 1 + 32*32, 1 + 32*32], CLS token first). Default False:
+                unchanged behaviour and return value.
 
         Returns:
-            Dict[str, Tensor]: Dictionary of feature maps.
+            Dict[str, Tensor]: Dictionary of feature maps (and the attention list if need_weights).
         """
         images_resized_dino = F.interpolate(images.tensor, size=(448, 448), mode='bilinear', align_corners=False)
-        embeddings = self.dinov2.forward_features(images_resized_dino)
+        if need_weights:
+            attn = []
+            attn_modules = [m for m in self.dinov2.modules() if hasattr(m, "qkv") and hasattr(m, "num_heads")]
+            handles = [m.register_forward_hook(self._attn_map_hook(attn)) for m in attn_modules]
+            try:
+                embeddings = self.dinov2.forward_features(images_resized_dino)
+            finally:
+                for h in handles:
+                    h.remove()
+        else:
+            embeddings = self.dinov2.forward_features(images_resized_dino)
         x_norm_patchtokens = embeddings["x_norm_patchtokens"]
 
         # print("images_resized_dino", images_resized_dino.shape)  # [4, 3, 448, 448]
@@ -74,6 +106,8 @@ class DINOv2Backbone(Backbone):
             # Only DINO
             features_dino[key] = torch.cat([x_resized], dim=1)
 
+        if need_weights:
+            return features_dino, attn
         return features_dino
 
     def output_shape(self):

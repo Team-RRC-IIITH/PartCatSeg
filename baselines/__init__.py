@@ -5,5 +5,7 @@ from .config import add_mask_former_config
 from .test_time_augmentation import SemanticSegmentorWithTTA
 from .catseg import CATSeg
 from .partcatseg import PartCATSeg
+from .partmaterialcatseg import PartMaterialCATSeg
 from .objcatseg import ObjCATSeg
 from .objpartcatseg import ObjPartCATSeg
+from .hops import Hops

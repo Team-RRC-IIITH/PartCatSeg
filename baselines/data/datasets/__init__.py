@@ -5,3 +5,4 @@ from .register_ade_part_234 import register_ade20k_part_234
 from .register_partimagenet import register_partimagenet
 from .register_partimagenet_ood import register_partimagenet_ood
 from .register_paco_tabletop import register_paco_tabletop
+from .register_dms_material import register_dms_material

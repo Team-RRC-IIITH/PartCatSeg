@@ -127,6 +127,20 @@ per-object classes are about as good as with GT masks but flip on a few objects 
 cup↔bottle, small bottle → cup). Object scores are often 0.06–0.2, so the object choice, not the
 masks, is now the weak link.
 
+`--obj-classes <json>` gives the class per mask instead (keys: mask file name, stem, or GC6D
+obj_id; `_`-prefixed keys are comments; `null` / unknown names fall back to the model, with a
+warning). Output names then carry `_given`, and each record has `object_source` given | predicted.
+`datasets/gc6d_obj_classes.json` maps GC6D obj_ids to PACO names for scenes 000000 and 000003. GC6D
+has **no object names anywhere** (`models_info.json` is geometry only), so they were named by eye.
+`export_sam3_masks.py --prompt pitcher=mug box can bottle` runs one SAM 3 pass per prompt, dedups
+overlapping masks (IoU > 0.5, best score wins) and writes `<stem>_sam3_classes.json`.
+`run_part_seg.sh` exposes both (`OBJ_CLASSES`, `SAM3_PROMPTS`).
+Measured 2026-11-04: on 000000 + 000003 the model's own object choice was wrong for 6 of 27 GT masks.
+With the class given, parts look mostly right on both GT and SAM 3 masks.
+**So the bottleneck for GC6D is object classification, not part quality.** That is why porting
+HOPS (CVPR 2026, a PartCATSeg fork that improves object extent and part under-segmentation, still
+evaluated with GT object classes, no released checkpoints) was judged not worth a retrain yet.
+
 Fixed 2026-10-28: the model's logits cover the *padded* input (ImageList pads to a multiple of 32).
 `sem_seg_postprocess` crops by input-pixel size on the low-res logit grid, i.e. not at all, so the
 padded rows were stretched over the image, shifting predictions by up to ~4 % vertically.
@@ -190,6 +204,171 @@ Design decisions:
   4 GPUs x 1 image. The PACO config therefore uses `IMS_PER_BATCH 1` + `SOLVER.ACCUM_STEPS 4`
   (`AccumTrainer` in `train_net.py`), which gives the same effective batch and LR schedule. Measured:
   16.1 GB peak, 1.23 s/step (about 6.8 h for 20k steps), and val eval about 11 min per pass (4.3 GB).
+
+## Parts + materials: PartMaterialCATSeg (added 2026-11-24)
+
+The model is `baselines/partmaterialcatseg.py`, a subclass of `PartCATSeg`; **`partcatseg.py` is not
+edited**.
+
+- **Head and predictor.** `PartMaterialCATSegHead` (`heads/part_material_cat_seg_head.py`) builds a
+  `PartMaterialCATSegPredictor` (`transformer/part_material_cat_seg_predictor.py`). That predictor
+  turns its `Aggregator` into a `PartMaterialAggregator` via `__class__` and adds:
+  - `conv_material`;
+  - `layers_material`;
+  - `material_decoder{1,2}`;
+  - `material_head`.
+- **Calling the head is unchanged.** It still returns `(part_obj, specific, costs)`, so
+  `infer_image.forward` works on the new model. `head.forward_material` gives the material logits.
+- **Material initialisation.** `PartMaterialCATSeg.load_state_dict` fills missing material tensors
+  from conv1 / layers / decoder1 / decoder2 / head of the *checkpoint being loaded*, not at
+  construction. Checkpoints are loaded after `__init__`, so a copy made at construction would copy
+  random weights. A smoke run showed no "not found in the checkpoint" warnings.
+- **Material vocabulary.** It comes from the `material_classes` metadata of `MODEL.MATERIAL.DATASET`
+  (`dms_material_train`). `predictor.set_material_vocab(names)` swaps it at test time.
+  `class_embeddings` appends the learned BG embedding when `BG_ON`, and `set_material_vocab` drops it,
+  because materials have no background class.
+- **Tasks.** Records carry `task`: DMS records are `"material"`, everything else is `"part"`. The
+  mapper `obj_part_material_semantic` (`object_part_material_mapper.py`) gives every output all three
+  maps, filled with 65535 where absent.
+- **Training.** Part records go to `PartCATSeg.forward` unchanged. Material records only run the
+  material branch, with BCE on labelled pixels, reported as `loss_material`.
+  **Never let a material image into PartCATSeg's loss.** With an all-ignore object map,
+  `obj_mask` is all False, so BG_ON sets the background target to 1 everywhere and `obj_loss` is
+  computed unmasked, which teaches "everything is background".
+- **Evaluation.** A `"material"` record returns `material_seg` (M×H×W sigmoid, padding cropped
+  correctly). `MaterialSemSegEvaluator` is chosen by `evaluator_type == "material_sem_seg"` in
+  `train_net.build_evaluator`.
+- **Dataset order.** `DATASETS.TRAIN[0]` and `TEST[0]` must be the PACO (part) datasets, because
+  `init_metadata` parses `"<obj>'s <part>"` from them. DMS metadata has `stuff_classes` = material
+  names only for the Visualizer.
+
+DMS data:
+- The source is a read-only flat dump in Rath's tree,
+  `/scratch2/ennovatex.Rath/dataset/Dense-Material-Segmentation`: 41,396 `images/<id>.jpg` and
+  `labels/<id>.png` (uint8 DMS ids), plus `taxonomy.json`. Its split was lost.
+- `DMS_material/split_ids.json` restores DMS's original split (22,492 / 9,412 / 9,492). It was fetched
+  from the `image_id` column of HF `AllanK24/apple-dms-materials` with
+  `Material_Seg_AppleDMS/dataset_helpers/fetch_split_ids.py`, run from a throwaway pyarrow venv in
+  `.tmp/pqvenv` (no env here has pyarrow; never pip into pixi).
+- One train pair in Rath's dump, `25262`, has its label rotated against the image (image 768×1024,
+  label 1024×768). It crashed the first full run at iteration 6467 with detectron2's
+  `SizeMismatchError`. The preprocessor now drops any pair whose image and label sizes differ, so
+  train holds 22,491. val / val_1k / test have no such pair and were unchanged byte for byte.
+- `datasets/dms_material_preprocess.py` writes `$DETECTRON2_DATASETS/DMS_material/`: uint16 labels
+  (65535 = ignore), `{train,val,test,val_1k}.json` (images by absolute path into Rath's tree) and
+  `classes.json`.
+- Classes are DMS's `semantic_labels` (52). No label / I cannot tell / Not on list / Bad polygon /
+  Multiple materials are ignored.
+- Names are rewritten for CLIP. `", "` means synonyms to `class_embeddings`, which averages them, so
+  "Plastic, clear" → "clear plastic", "Wood, tree" → "tree bark", and "/" → ", ".
+
+Measured (smoke run, 2026-11-24):
+- 16.0 GB peak, ~0.73 s per optimizer step (4 images).
+- PACO 21,126 + DMS 22,491 training images, so roughly a 50/50 mix by plain concatenation.
+- The config's `EVAL_PERIOD` is 5000: PACO val takes ~12.5 min per pass (0.47 s/image).
+- Detectron2 runs the final evaluation even with `TEST.EVAL_PERIOD 0`.
+
+`ProgressBarHook` (`train_net.py`, main process only) is a tqdm bar over optimizer steps that starts at
+the resumed iteration and shows the median of the last 20 losses; `PROGRESS_BAR False` disables it.
+Detectron2's 20-iteration log lines still print, so the bar is redrawn below them.
+
+Material prompt templates:
+- `MODEL.MATERIAL.PROMPT_TEMPLATES`: `""` (default) = the part templates (ImageNet, 80);
+  `"material"` = `baselines/third_party/material_templates.py` (80).
+- The count must stay 80, because `conv_material` (80 → 128 channels) is initialised from `conv1`;
+  the predictor raises otherwise.
+- Ablation config: `partmaterialcatseg_paco_dms_mattmpl.yaml`. `train_partmaterial.sh` takes
+  `CFG=`, and `OUT` defaults to `output/<config name>`. `infer_part_material.py --config` loads it.
+- The default stayed ImageNet on purpose: runs and checkpoints made before the option existed must
+  keep the text embeddings they were trained with.
+- `docs/partmaterial/compare_templates.py` scores the raw, untrained cost volume zero-shot on DMS val
+  (CPU) for both sets.
+
+Over-fitting checks:
+- `ValLossHook` in `train_net.py` (`TEST.VAL_LOSS_PERIOD` > 0) logs `val_<loss>` on a fixed held-out
+  set, each loss averaged over its own task's images only.
+- The held-out images are mapped once at start-up, so their random crops are frozen.
+- `plot_training.py <run dir>` plots train vs held-out losses and the validation mIoU.
+- The hook was added 2026-11-24 16:52. The first full run (`output/partmaterialcatseg_paco_dms`,
+  started 16:48) predates it, so it has no `val_*` series.
+- **Never use `FORCE=1` for a test while a training run may be live.** A smoke test OOM'd next to the
+  user's 16.6 GB run, because the GPU only has ~7 GB of headroom then. It only crashed itself, but it
+  could equally have been the other way round.
+
+Run: `bash train_partmaterial.sh`, then `pixi run python infer_part_material.py <image dir>`. Both
+are documented in the README.
+
+`infer_part_material.py --sam3` (or `--masks-dir DIR`, masks `DIR/<stem>_*.png`) is the per-object
+mode, and the one to use on GC6D. It reuses `infer_image.label_map_per_object` for parts, and predicts
+materials on the same square crop, keeping only pixels inside the mask (`material_per_object`).
+- Whole-image material maps are 96×96 before upsampling, so on a GC6D frame small objects took the
+  bin's "opaque plastic".
+- SAM 3 runs first in a subprocess with SegObjectMaterial's python, so the two models never share
+  the GPU.
+- `export_sam3_masks.py` takes several images and uses `Path.absolute()`, not `resolve()`: resolving
+  a symlink to `scenes/<id>/rgb/000001.png` gave every scene the stem `000001`, so their masks
+  overwrote each other.
+- `viz_part_material_report.py` makes the meeting figure from a per-object run (CPU, label PNGs + JSON).
+  It needs `part_classes` / `material_colors` in the JSON, which `infer_part_material.py` has written
+  since 2026-11-25; rerun inference for older results.
+
+**`/tmp` (this session's scratchpad) is on `/`, which has <1 GB free. Put any large temp files in
+`.tmp/`, never the scratchpad.**
+
+## HOPS (AFM + AEM), ported 2026-11-25, not yet trained
+
+Port of HOPS (CVPR 2026, `github.com/TJU-IDVLab/HOPS`, a PartCATSeg fork; read-only clone in
+`.tmp/hops_src/repo`, never run code from it). It is the meta-arch `Hops` (`baselines/hops.py`, standalone,
+not a PartCATSeg subclass) with:
+- head `HopsHead` (`heads/hops_head.py`);
+- `transformer/hops_{predictor,model}.py`;
+- evaluator `HopsEvaluator` (`evaluation/hops_evaluation.py`, mapped in `train_net.evaluator_classes`);
+- configs `configs/base_hops_config.yaml` and `configs/zero_shot/hops_{voc,ade,partimagenet}.yaml`.
+
+`transformer/AFM_module.py` is copied for reference but nothing imports it. HOPS's `baselines/tagclip/`
+and top-level `clip/` were not ported: they are never imported, and `tagclip` would need a top-level
+`clip` package.
+Run: `python train_net.py --num-gpus 1 --config-file configs/zero_shot/hops_voc.yaml` (README "HOPS (AFM + AEM)").
+It needs `pretrain_weights/model_final_base.pth` (CAT-Seg base, **not downloaded**:
+`wget https://huggingface.co/hamacojr/CAT-Seg/resolve/main/model_final_base.pth -O pretrain_weights/model_final_base.pth`).
+
+Shared files gained opt-in arguments only. With their defaults, outputs are bit-identical to before
+(checked with `torch.equal` on CPU, scripts in `.tmp/hops_port/`):
+- `third_party/model_vpt.py` (the file `clip.load` builds): `need_weights` returns 12 per-block attention
+  maps of shape [B, 577, 577], averaged over heads. `hops_compat` reproduces HOPS's edit, which applies
+  the **last block twice** for dense features: `forward_dense`, then the full block. Features differ by
+  up to ~2.9 from the default. Only `Hops` passes `hops_compat=True`. `encode_image_with_attn` is new.
+- `third_party/model.py`: `need_weights` (unused by `clip.load`).
+- `backbone/dinov2_backbone.py`: `forward(images, need_weights=False)`. If True, it also returns the 12
+  per-block DINOv2 attention maps of shape [B, 6, 1025, 1025]. They are recomputed by forward hooks
+  because HOPS's modified local DINOv2 is not available and the torch.hub cache must not be edited.
+  `Hops` asks for them only with `MODEL.HOPS.COMPUTE_AFM_A True`, because the released code never uses
+  the fused attention.
+
+HOPS's own `partcatseg.py` is a copy of `hops.py` under the class name PartCATSeg, and it is not even
+imported there. **Ours is untouched.**
+
+Released-code oddities, reproduced on purpose and commented at the top of `baselines/hops.py`:
+- **AEM is off in training too**: `AEM=1` lands in the `AEM_A` argument.
+- `AFM_A` is computed but never used.
+- The aggregator layers are not chained, and `layers_part` starts from random init.
+- The JSD loss is unused.
+- The evaluator scores without GT object conditioning, with background in the mIoU, under the keys
+  `pred_with_gt` / `pred_without_gt`, so its numbers are not comparable with PartCATSeg's `oracle_obj`.
+- `osi-*` is meaningless on PartImageNet: the part-to-object table falls back to ADE's.
+
+The port's only other changes are `"cuda"` → `"cuda" if available` and `.cuda()` → `.to(self.device)`.
+These are identical on a GPU and let the model build on CPU.
+
+Verified on CPU, without weights, using `.tmp/hops_port/build_hops.py` and the PartImageNet config.
+- One real training sample: forward + backward, `loss_sem_seg` 1.31. Gradients reach `layers`,
+  `layers_part`, the decoder and DINOv2.
+- One test image through `HopsEvaluator`.
+- Nothing has run on the GPU yet.
+
+**Pre-existing bug, not HOPS-specific: VOC training is broken here.** `datasets/utils.py:19` builds
+the object-map path with `sem_seg_file_name.replace('part','obj')`. That replaces every occurrence,
+so the data root `part_datasets` also becomes `obj_datasets`, a directory that does not exist.
 
 ## Architecture
 

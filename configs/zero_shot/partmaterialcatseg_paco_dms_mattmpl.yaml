@@ -1,0 +1,9 @@
+# Ablation of partmaterialcatseg_paco_dms.yaml: material names are encoded with material-specific
+# prompt templates (baselines/third_party/material_templates.py, 80, e.g. "a photo of something made
+# of {}.", "the texture of {}.") instead of CLIP's ImageNet object templates. Everything else is equal.
+# Train: CFG=configs/zero_shot/partmaterialcatseg_paco_dms_mattmpl.yaml bash train_partmaterial.sh
+_BASE_: partmaterialcatseg_paco_dms.yaml
+MODEL:
+  MATERIAL:
+    PROMPT_TEMPLATES: "material"
+OUTPUT_DIR: "output/partmaterialcatseg_paco_dms_mattmpl"

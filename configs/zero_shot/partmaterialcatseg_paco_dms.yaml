@@ -1,0 +1,27 @@
+# Part + material: PartCATSeg with an open-vocabulary material branch (baselines/partmaterialcatseg.py),
+# trained on PACO tabletop parts and DMS materials together, ~50/50 by image count (21k + 22k).
+# Fine-tunes from the PACO PartCATSeg model; the material branch starts as a copy of its trained
+# part/object aggregator (PartMaterialCATSeg.load_state_dict).
+_BASE_: partcatseg_paco_tabletop.yaml
+MODEL:
+  META_ARCHITECTURE: "PartMaterialCATSeg"
+  WEIGHTS: "output/partcatseg_paco_tabletop/model_final.pth"
+  SEM_SEG_HEAD:
+    NAME: "PartMaterialCATSegHead"
+  MATERIAL:
+    DATASET: "dms_material_train"   # material vocabulary (52 DMS classes)
+    LOSS_WEIGHT: 1.0
+INPUT:
+  DATASET_MAPPER_NAME: "obj_part_material_semantic"
+DATASETS:
+  # PACO first: PartCATSeg reads its part vocabulary from TRAIN[0] and TEST[0]
+  TRAIN: ("paco_tabletop_obj_part_sem_seg_train", "dms_material_train")
+  TEST: ("paco_tabletop_obj_part_sem_seg_val_obj_condition", "dms_material_val_1k")
+TEST:
+  EVAL_PERIOD: 5000   # PACO val ~12.5 min + DMS val_1k ~2.7 min per pass
+  # held-out losses every 1k iterations, for over-fitting checks (ValLossHook in train_net.py;
+  # plot with plot_training.py): 200 PACO val + 200 DMS val images, ~30 s per pass
+  VAL_LOSS_PERIOD: 1000
+  VAL_LOSS_DATASETS: ("paco_tabletop_obj_part_sem_seg_val", "dms_material_val")
+  VAL_LOSS_IMAGES: 200
+OUTPUT_DIR: "output/partmaterialcatseg_paco_dms"
