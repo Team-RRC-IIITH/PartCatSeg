@@ -8,3 +8,4 @@ from . import (
     backbone,
 )
 from .heads.hops_head import HopsHead
+from .heads.part_material_hops_head import PartMaterialHopsHead

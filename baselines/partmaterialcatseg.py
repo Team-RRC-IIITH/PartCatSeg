@@ -35,6 +35,7 @@ MATERIAL_INIT = {
     "material_head.": "head.",
 }
 TRANSFORMER = "sem_seg_head.predictor.transformer."
+MATERIAL_IGNORE = 65535  # DMS labels (datasets/dms_material_preprocess.py)
 
 
 @META_ARCH_REGISTRY.register()
@@ -84,7 +85,8 @@ class PartMaterialCATSeg(PartCATSeg):
         _, logits = self.material_logits(batched_inputs)
         targets = torch.stack([x["material_sem_seg"] for x in batched_inputs]).to(self.device).long()
         logits = F.interpolate(logits, size=targets.shape[-2:], mode="bilinear", align_corners=False)
-        valid = targets != self.sem_seg_head.ignore_value
+        # DMS's ignore value (65535) is not the part head's on Pascal-Part (255): skip both
+        valid = (targets != MATERIAL_IGNORE) & (targets != self.sem_seg_head.ignore_value)
         if not valid.any():
             return logits.sum() * 0.0
         logits = logits.permute(0, 2, 3, 1)[valid]  # (labelled pixels, M)

@@ -41,6 +41,7 @@ from baselines import add_mask_former_config, SemanticSegmentorWithTTA
 from baselines.data import (
     SemanticObjPartDatasetMapper,
     SemanticObjPartMaterialDatasetMapper,
+    PartImagenetMaterialDatasetMapper,
     PartImagenetDatasetMapper,
     PartImagenetOODDatasetMapper,
 )
@@ -64,6 +65,7 @@ evaluator_classes = {
     "PartCATSeg": PartCATSegEvaluator,
     "PartMaterialCATSeg": PartCATSegEvaluator,
     "Hops": HopsEvaluator,  # HOPS's own protocol, see baselines/evaluation/hops_evaluation.py
+    "PartMaterialHops": PartCATSegEvaluator,  # parts scored oracle_obj, like PartMaterialCATSeg
     # "ObjCATSeg": ObjCATSegEvaluator,
     # "ObjPartCATSeg": ObjCATSegEvaluator,
 }
@@ -229,6 +231,8 @@ class Trainer(DefaultTrainer):
             return SemanticObjPartDatasetMapper(cfg, is_train)
         if cfg.INPUT.DATASET_MAPPER_NAME == "obj_part_material_semantic":
             return SemanticObjPartMaterialDatasetMapper(cfg, is_train)
+        if cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet_material":
+            return PartImagenetMaterialDatasetMapper(cfg, is_train)
         if cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet":
             return PartImagenetDatasetMapper(cfg, is_train)
         if cfg.INPUT.DATASET_MAPPER_NAME == "partimagenet_ood":
@@ -396,6 +400,9 @@ def setup(args):
     add_deeplab_config(cfg)
     add_mask_former_config(cfg)
     cfg.set_new_allowed(True)
+    # declared here so `PROGRESS_BAR False` also works as a command-line override (merge_from_list
+    # rejects keys that don't exist yet, even with set_new_allowed)
+    cfg.PROGRESS_BAR = True
 
     cfg.merge_from_file(args.config_file)
     cfg.merge_from_list(args.opts)

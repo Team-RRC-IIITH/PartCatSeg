@@ -9,3 +9,4 @@ from .partmaterialcatseg import PartMaterialCATSeg
 from .objcatseg import ObjCATSeg
 from .objpartcatseg import ObjPartCATSeg
 from .hops import Hops
+from .partmaterialhops import PartMaterialHops
