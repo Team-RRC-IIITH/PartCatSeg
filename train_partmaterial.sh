@@ -8,6 +8,7 @@
 #   bash train_partmaterial.sh                                          # full run: 20k iterations
 #   OUT=output/pm_smoke bash train_partmaterial.sh SOLVER.MAX_ITER 20 TEST.EVAL_PERIOD 0   # smoke test
 #   CFG=configs/zero_shot/partmaterialcatseg_paco_dms_mattmpl.yaml bash train_partmaterial.sh  # material templates
+#   CFG=configs/zero_shot/partmaterialcatseg_radio_paco_dms.yaml bash train_partmaterial.sh     # C-RADIOv4 guidance
 #
 # OUT defaults to output/<config name>.
 # Trailing args are detectron2 config overrides (KEY VALUE pairs). Re-running resumes from
@@ -21,6 +22,17 @@ CFG=${CFG:-configs/zero_shot/partmaterialcatseg_paco_dms.yaml}
 OUT=${OUT:-output/$(basename "$CFG" .yaml)}
 NUM_GPUS=${NUM_GPUS:-1}
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # less fragmentation near the 24 GB limit
+
+# RADIOBackbone (C-RADIOv4) needs timm >= 1.0; the env pins 0.9.1. Until the env is upgraded, put a
+# newer timm first on PYTHONPATH (RADIO_TIMM_PATH: a dir holding a `timm` package or symlink).
+if grep -q RADIOBackbone "$CFG"; then
+    if ! pixi run --frozen python -c "import sys,timm; sys.exit(int(timm.__version__.split('.')[0]) < 1)" 2>/dev/null; then
+        RADIO_TIMM_PATH=${RADIO_TIMM_PATH:-$PWD/.cache/radio_timm}
+        [ -f "$RADIO_TIMM_PATH/timm/__init__.py" ] || { echo "RADIO needs timm >= 1.0: set RADIO_TIMM_PATH"; exit 1; }
+        export PYTHONPATH="$RADIO_TIMM_PATH${PYTHONPATH:+:$PYTHONPATH}"
+        echo "RADIO: using timm from $RADIO_TIMM_PATH"
+    fi
+fi
 
 busy=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader)
 if [ -n "$busy" ] && [ "${FORCE:-0}" != 1 ]; then

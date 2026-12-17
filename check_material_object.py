@@ -95,8 +95,8 @@ def gc6d_samples(root, scenes, frames, obj_classes, obj_names, min_area):
     return out, dict(skipped)
 
 
-def paco_samples(splits, per_class, obj_names, seed):
-    """(image path, object map path, class index) pairs, up to per_class per class."""
+def paco_samples(splits, per_class, paco_names, seed):
+    """Per PACO class index: (image path, object map path, class index), up to 2 x per_class."""
     by_class = defaultdict(list)
     for split in splits:
         for r in json.loads((Path(PACO_ROOT) / f"{split}.json").read_text()):
@@ -104,7 +104,7 @@ def paco_samples(splits, per_class, obj_names, seed):
                 by_class[c].append((r["file_name"], r["obj_sem_seg_file_name"], c))
     rng = np.random.RandomState(seed)
     out = []
-    for c in range(len(obj_names)):
+    for c in range(len(paco_names)):
         items = by_class.get(c, [])
         idx = rng.permutation(len(items))[:per_class * 2]   # spare ones replace too-small regions
         out.append([items[i] for i in idx])
@@ -122,9 +122,13 @@ def compute_vectors(args, out_npz):
     predictor = model.sem_seg_head.predictor
     obj_names = list(predictor.test_obj_in_part_classes)
     mat_names = list(predictor.material_classes)
+    # the PACO object map uses classes.json's order; the model sorts its own (and has no part-less
+    # objects, e.g. "ball"), so map by name
     paco_names = json.loads((Path(PACO_ROOT) / "classes.json").read_text())["OBJ_CLASS_NAMES"]
-    if paco_names != obj_names:
-        sys.exit(f"model object order differs from PACO classes.json:\n{obj_names}\n{paco_names}")
+    paco_to_model = {i: obj_names.index(n) for i, n in enumerate(paco_names) if n in obj_names}
+    missing = sorted(set(obj_names) - set(paco_names))
+    if missing:
+        sys.exit(f"model objects absent from PACO classes.json: {missing}")
 
     obj_classes = {k: v for k, v in json.loads(Path(args.obj_classes).read_text()).items()
                    if not k.startswith("_")}
@@ -147,11 +151,13 @@ def compute_vectors(args, out_npz):
         torch.cuda.empty_cache()
 
     p_mat, p_cls = [], []
-    per_class = paco_samples(args.prior_splits, args.prior_per_class, obj_names, args.seed)
-    total = sum(min(len(v), args.prior_per_class) for v in per_class)
+    per_class = paco_samples(args.prior_splits, args.prior_per_class, paco_names, args.seed)
+    total = sum(min(len(v), args.prior_per_class) for c, v in enumerate(per_class) if c in paco_to_model)
     print(f"PACO prior: up to {args.prior_per_class} regions per class, ~{total} crops")
     done = 0
-    for c, items in enumerate(per_class):
+    for c, items in enumerate(per_class):   # c indexes PACO's object map
+        if c not in paco_to_model:
+            continue
         kept = 0
         for img_path, obj_path, _ in items:
             if kept == args.prior_per_class:
@@ -162,7 +168,7 @@ def compute_vectors(args, out_npz):
             image = np.asarray(Image.open(img_path).convert("RGB"))
             _, m = mask_vectors(cfg, model, image, mask, args.crop_size, args.crop_margin, want_objects=False)
             p_mat.append(m)
-            p_cls.append(c)
+            p_cls.append(paco_to_model[c])
             kept += 1
             done += 1
             if done % 100 == 0:
@@ -278,7 +284,7 @@ def analyse(npz_path, out_dir):
         mark = "" if p0[i] == gt[i] else "  <- wrong"
         say(f"  {scene[i]:<7}{int(meta[i][2]):>4} {obj_id[i]:>6}  {obj_names[gt[i]]:<10} {obj_names[p0[i]]:<14} "
             f"{rank[i]:>8}  " + ", ".join(f"{mat_names[m]} {q[i, m]:.2f}" for m in top) + mark)
-    say("\nmat-rank = rank of the true class among all 39 under material alone (1 = best).")
+    say("\nmat-rank = rank of the true class among all model objects under material alone (1 = best).")
     say("Masks from different frames of one object are NOT independent: judge by distinct objects.")
 
     text = "\n".join(lines)

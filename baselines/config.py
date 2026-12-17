@@ -170,6 +170,12 @@ def add_our_config(cfg):
     cfg.MODEL.CLIP_PIXEL_MEAN = [122.7709383, 116.7460125, 104.09373615]
     cfg.MODEL.CLIP_PIXEL_STD = [68.5005327, 66.6321579, 70.3231630]
 
+    # C-RADIOv4 appearance-guidance backbone (baselines/modeling/backbone/radio_backbone.py),
+    # used only when MODEL.BACKBONE.NAME is "RADIOBackbone"
+    cfg.MODEL.RADIO = CN()
+    cfg.MODEL.RADIO.VERSION = "c-radio_v4-h"
+    cfg.MODEL.RADIO.RESOLUTION = 512   # input side; 512 / 16 = 32x32 tokens, DINOv2's grid
+
 
 def add_mask_former_config(cfg):
     """

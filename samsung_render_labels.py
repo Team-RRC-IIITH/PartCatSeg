@@ -398,9 +398,10 @@ def render_onimage(image, stem, table, obj_masks, part_masks, out_dir, args):
     th = round(big * 1.1) + round(big * 0.75) + 26
     bar = Image.new("RGB", (W, th), (255, 255, 255))
     db = ImageDraw.Draw(bar)
-    scene, cam = stem.rsplit("_cam", 1) if "_cam" in stem else (stem, "?")
+    scene, cam = stem.rsplit("_cam", 1) if "_cam" in stem else (stem, None)
+    where = f"{scene}  cam {cam}" if cam else scene
     n_obj = len(table["objects"])
-    db.text((12, 6), f"{scene}  cam {cam}  -  parts + materials ({n_obj} objects)", font=title_f, fill=(0, 0, 0))
+    db.text((12, 6), f"{where}  -  parts + materials ({n_obj} objects)", font=title_f, fill=(0, 0, 0))
     db.text((12, 12 + round(big * 1.1)),
             "colour = material of each part  |  black lines = part boundaries  |  white = object outline  |  "
             "big label = object id, class, main part",
@@ -408,7 +409,7 @@ def render_onimage(image, stem, table, obj_masks, part_masks, out_dir, args):
     # left: the untouched camera image (same crop), for comparison; right: the prediction
     lbar = Image.new("RGB", (W, th), (255, 255, 255))
     dl = ImageDraw.Draw(lbar)
-    dl.text((12, 6), f"{scene}  cam {cam}  -  input (camera image)", font=title_f, fill=(0, 0, 0))
+    dl.text((12, 6), f"{where}  -  input (camera image)", font=title_f, fill=(0, 0, 0))
     dl.text((12, 12 + round(big * 1.1)), "same crop as the prediction, no overlay", font=sub_f, fill=(70, 70, 70))
     gap = max(8, big // 2)
     fig = Image.new("RGB", (2 * W + gap, H + th), (255, 255, 255))

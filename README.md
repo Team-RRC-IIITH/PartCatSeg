@@ -561,6 +561,21 @@ pixi run python infer_part_material.py <dir> --config configs/zero_shot/partmate
 A checkpoint must be used with the config it was trained with: its weights expect its templates'
 text embeddings.
 
+**C-RADIOv4 guidance backbone.** `configs/zero_shot/partmaterialcatseg_radio_paco_dms.yaml` replaces the
+DINOv2 ViT-S/14 appearance guidance with frozen C-RADIOv4-H features (1280 channels at 512² input,
+`RADIOBackbone`). Everything else is the same as `partmaterialcatseg_paco_dms.yaml`.
+RADIO is frozen and kept out of the checkpoints. It needs timm >= 1.0, which `train_partmaterial.sh`
+supplies through `PYTHONPATH` (`.cache/radio_timm`, or set `RADIO_TIMM_PATH`).
+
+```sh
+CFG=configs/zero_shot/partmaterialcatseg_radio_paco_dms.yaml bash train_partmaterial.sh   # -> output/partmaterialcatseg_radio_paco_dms
+CFG=configs/zero_shot/partmaterialcatseg_radio_paco_dms.yaml OUT=output/pm_radio_smoke \
+    bash train_partmaterial.sh SOLVER.MAX_ITER 20 TEST.EVAL_PERIOD 0                     # smoke test
+PYTHONPATH=.cache/radio_timm pixi run python infer_part_material.py <dir> \
+    --config configs/zero_shot/partmaterialcatseg_radio_paco_dms.yaml \
+    --weights output/partmaterialcatseg_radio_paco_dms/model_final.pth
+```
+
 Zero-shot, before any training, the two template sets give the same raw cost volume quality on 300
 DMS val images: mIoU 12.0 (ImageNet) vs 11.5 (material), pixel accuracy 28.6 for both
 (`docs/partmaterial/compare_templates.py`). A large gain from the trained ablation is therefore
