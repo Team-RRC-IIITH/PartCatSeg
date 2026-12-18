@@ -15,7 +15,12 @@
 </h4>
 
 <div align="center">
-    <img src="assets/part_catseg_overall_architecture.png" alt="PartCATSeg architecture" width="85%"/>
+    <img src="assets/partmaterialcatseg_architecture.png" alt="PartMaterialCATSeg architecture" width="100%"/>
+    <br/>
+    <sub>PartMaterialCATSeg: PartCATSeg's part + object (①) and object-specific part (②) pathways, plus the
+    added material pathway (③). Aggregation and upsampling layers in detail:
+    <a href="assets/partmaterialcatseg_architecture_detailed.png">full figure</a>.
+    Upstream PartCATSeg diagram: <a href="assets/part_catseg_overall_architecture.png">here</a>.</sub>
 </div>
 
 PartCATSeg segments object parts open-vocabulary, by aggregating a CLIP image–text cost volume with
