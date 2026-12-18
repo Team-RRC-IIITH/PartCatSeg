@@ -97,17 +97,26 @@ track (`summarize_benchmarks.py`).
 | model | config | PACO test part mIoU | DMS test material mIoU / mAcc / pAcc |
 |---|---|---|---|
 | PartCATSeg, fine-tuned from the ADE model | `partcatseg_paco_tabletop.yaml` | 26.6 | — |
-| **PartMaterialCATSeg** | `partmaterialcatseg_paco_dms.yaml` | **28.3** | 43.4 / 51.8 / 79.9 |
+| **PartMaterialCATSeg** | `partmaterialcatseg_paco_dms.yaml` | 28.3 | 43.4 / 51.8 / 79.9 |
 | HOPS | `hops_paco_tabletop.yaml` | 10.5 | — |
-| PartMaterialHops | `partmaterialhops_paco_dms.yaml` | 8.8 | **44.9** / 53.5 / 81.2 |
-| PartMaterialCATSeg, RADIO guidance | `partmaterialcatseg_radio_paco_dms.yaml` | *training* | *training* |
+| PartMaterialHops | `partmaterialhops_paco_dms.yaml` | 8.8 | 44.9 / 53.5 / 81.2 |
+| PartMaterialCATSeg, RADIO guidance | `partmaterialcatseg_radio_paco_dms.yaml` | **28.8** | **47.2 / 55.6 / 82.7** |
 
 PACO val `mIoU-base` peaks at 44.95 (PartCATSeg, step 17k) and 44.65 (PartMaterialCATSeg, step 15k);
 test (PACO's `test` split, the original LVIS val) is scored once at the end. HOPS's released code has several
 deviations from its paper, reproduced on purpose; see [docs/hops.md](docs/hops.md).
 
-RADIO guidance at step 10k vs DINOv2 at the same step: parts 41.4 vs 42.6 (val), materials
-**45.0 vs 41.2** (DMS val_1k). See [docs/radio.md](docs/radio.md).
+**RADIO guidance** (C-RADIOv4-H instead of DINOv2, everything else the same) helps materials clearly and
+parts only a little:
+
+| test set | DINOv2 | RADIO | Δ |
+|---|---|---|---|
+| PACO parts mIoU, GT object class (`oracle_obj`) | 28.3 | 28.8 | +0.5 |
+| PACO parts mIoU, no GT object (`pred_all`) | 16.6 | 18.6 | +2.0 |
+| DMS materials mIoU | 43.4 | 47.2 | **+3.9** |
+
+On PACO val, RADIO's parts `mIoU-base` ends at 48.2 vs DINOv2's 43.7 (peak 44.65). On test that gain shrinks
+to 40.0 vs 39.4. Training took 16.5 GB at 0.74 s/step, the same cost as DINOv2. See [docs/radio.md](docs/radio.md).
 
 ### 3. What limits it on real scenes
 
@@ -120,7 +129,10 @@ RADIO guidance at step 10k vs DINOv2 at the same step: parts 41.4 vs 42.6 (val),
   - parts: 53.6 vs 32.3 PACO test mIoU with GT class (fixed vocabulary, not open-vocabulary);
   - materials: 62.9 vs 28.4 per-object mIoU on DMS, also above FMMC's 49.0.
 
-  This is the motivation for the RADIO-guidance run.
+  This motivated the RADIO-guidance run (section 2). Swapping RADIO into our architecture recovers little
+  of the parts gap (28.3 → 28.8, vs 53.6 for the probe), so for parts the limit seems to be the CLIP
+  cost volume and aggregation, not the guidance features. The probe's "ours" (32.3) comes from the
+  probe's own scoring script, so compare it only with 53.6, not with the table above.
 - Our material head beats zero-shot RADIO (61.5 vs 25.9 per-object accuracy), so materials still come
   from our model in the RADIO-class pipeline.
 
